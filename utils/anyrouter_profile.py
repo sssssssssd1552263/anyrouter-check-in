@@ -1,0 +1,262 @@
+"""AnyRouter 每日签到，通过已登录的个人资料页面操作。"""
+
+from __future__ import annotations
+
+import asyncio
+import os.path
+import re
+import shutil
+from http.cookies import CookieError, SimpleCookie
+from urllib.parse import urlsplit
+
+from playwright.async_api import Error, Page, async_playwright
+from playwright.async_api import TimeoutError as PlaywrightTimeout
+
+from utils.config import AccountConfig, ProviderConfig
+from utils.proxy import get_playwright_proxy
+
+ORIGIN = 'https://anyrouter.top'
+PROFILE = ORIGIN + '/profile'
+TITLE = re.compile(r'^(每日签到|Daily check[ -]?in)$', re.I)
+PENDING = re.compile(r'^(立即签到|签到|签到领取|今日签到|Check[ -]?in(?: now| today)?)$', re.I)
+DONE = re.compile(r'^(已签到|(?:今日|今天)已签到|(?:Already )?Checked[ -]in(?: today)?)$', re.I)
+LOGIN = re.compile(r'^(登\s*录|Sign in|Log in|Login)$', re.I)
+LOGIN_PATHS = ('/login', '/sign-in', '/signin', '/auth/login')
+EMAIL_LOGIN = re.compile(
+	r'^(?:使用)?(?:邮箱|邮箱密码|账号密码)登录$|^(?:Continue|Sign in|Log in) with (?:email|password)$', re.I
+)
+HUMAN = re.compile(
+	r'人机验证|人机校验|验证您是真人|请完成.{0,5}验证|请输入.{0,5}验证码|双[重因素]+验证|'
+	r'verify (?:that )?you are human|complete the (?:security check|captcha)|two.factor authentication|'
+	r'enter (?:your |the )?(?:verification|authentication) code',
+	re.I,
+)
+
+
+def _official(url: str) -> bool:
+	parts = urlsplit(url)
+	return parts.scheme == 'https' and parts.netloc.lower() in ('anyrouter.top', 'anyrouter.top:443')
+
+
+def _challenge(page: Page):
+	interactive = page.locator(
+		'input[autocomplete="one-time-code"], iframe[src*="recaptcha"][src*="/anchor"], '
+		'iframe[src*="hcaptcha.com"][src*="checkbox"], iframe[src*="challenges.cloudflare.com"][src*="/turnstile/"], '
+		'iframe[title*="security challenge" i], iframe[title*="安全质询"]'
+	)
+	return page.get_by_text(HUMAN).or_(interactive).filter(visible=True).first
+
+
+async def _page_stage(page: Page) -> str:
+	"""Only report fixed labels, never the actual title, URL query, form data or page text."""
+	if not _official(page.url):
+		return '浏览器错误页' if page.url.startswith(('chrome-error:', 'about:')) else '站外页面'
+	path = urlsplit(page.url).path.rstrip('/')
+	stage = (
+		'登录页'
+		if path in LOGIN_PATHS
+		else {'/profile': '资料页', '/dashboard': '看板', '/console': '看板'}.get(path, '其他页面')
+	)
+	signals = (
+		('签到标题', page.get_by_text(TITLE)),
+		('密码输入框', page.locator('input[type=password]')),
+		('人工验证提示', _challenge(page)),
+		(
+			'验证组件',
+			page.locator('iframe[title*="security challenge" i],iframe[title*="安全质询"],iframe[src*="captcha" i]'),
+		),
+		(
+			'访问错误提示',
+			page.get_by_text(re.compile(r'Access denied|Bad gateway|无法访问此网站|拒绝访问|服务不可用', re.I)),
+		),
+	)
+	visible = [label for label, locator in signals if await locator.filter(visible=True).count()]
+	return f'{stage}，可见{"、".join(visible) or "控件未识别"}'
+
+
+def _result(account_name, success, message):
+	level = 'SUCCESS' if success is True else 'FAILED' if success is False else 'UNVERIFIED'
+	print(f'[{level}] {account_name}: {message}')
+	return success, None, None if success is True else {'success': False, 'error': message}
+
+
+async def _controls(page: Page):
+	title = page.get_by_text(TITLE).filter(visible=True)
+	boundary = title.locator(
+		'xpath=ancestor::*[self::header or self::section or self::article or @role="region" or @data-slot="card" '
+		'or @data-slot="card-header" or contains(concat(" ", @class, " "), " card ") '
+		'or contains(concat(" ", @class, " "), " semi-card ")][1]'
+	)
+	# Dates may be buttons with the accessible name "已签到" too.
+	header_button = page.locator(
+		':is(button,[role="button"]):not(table *,[role="grid"] *,[role="gridcell"],[role="gridcell"] *,'
+		'[data-day],[data-date],[data-history] *,[class*="calendar" i] *,[class*="history" i] *,'
+		'[data-slot*="calendar" i] *,[aria-label*="历史"] *,[aria-label*="日历"] *)'
+	)
+	# In the compact layout the foldout title and the check-in button are siblings in a plain flex row.
+	if not await boundary.count():
+		parents = title.locator(
+			'xpath=ancestor::*[position() <= 7 and self::div and not(@id="root") and not(@id="app")]'
+		)
+		button = page.get_by_role('button', name=PENDING).or_(page.get_by_role('button', name=DONE))
+		other_heading = page.get_by_role('heading').filter(has_not_text=TITLE)
+		boundary = parents.filter(has=button.and_(header_button), has_not=other_heading).last
+	pending = boundary.get_by_role('button', name=PENDING).and_(header_button)
+	done = boundary.get_by_role('button', name=DONE).and_(header_button)
+	badge = title.locator('xpath=following-sibling::*[1][self::span or @data-slot="badge" or @role="status"]')
+	return pending, done.or_(badge.filter(has_text=DONE, visible=True)).first
+
+
+async def _login(page: Page, account: AccountConfig, timeout_ms: int) -> bool:
+	"""Submit one first-party password form. Interactive verification is handled by the account holder."""
+	password = page.locator('input[type=password]:visible')
+	if not await password.count():
+		entry = page.get_by_role('button', name=EMAIL_LOGIN)
+		if await entry.count() != 1:
+			return False
+		await entry.click()
+		await password.wait_for(timeout=timeout_ms)
+	if not _official(page.url) or await _challenge(page).is_visible():
+		return False
+	form = password.locator('xpath=ancestor::form[1]')
+	scope = form if await form.count() else page
+	identifier = scope.locator(
+		'input:is([type=email],[name=username],[name=email],[name=identifier],[name=account],'
+		'[autocomplete=username],[autocomplete=email],[placeholder*="邮箱"],[placeholder*="用户名"]):visible'
+	)
+	if not await identifier.count() and await form.count():
+		identifier = form.locator('input:is([type=text],:not([type])):visible')
+	submit = scope.get_by_role('button', name=LOGIN)
+	if await identifier.count() != 1 or await submit.count() != 1:
+		return False
+	target = await submit.evaluate(
+		'el => el.getAttribute("formaction") ? el.formAction : el.form?.action || location.href'
+	)
+	if not _official(target) or not _official(page.url):
+		return False
+	await identifier.fill(account.email)
+	if not _official(page.url):
+		return False
+	await password.fill(account.password)
+	if not _official(page.url) or await _challenge(page).is_visible():
+		return False
+	await submit.click()
+	await password.wait_for(state='hidden', timeout=timeout_ms)
+	return _official(page.url) and not await _challenge(page).is_visible()
+
+
+async def check_profile_page(page: Page, account: AccountConfig, account_name: str, *, timeout_ms: int = 30_000):
+	page.set_default_timeout(timeout_ms)
+	title = page.get_by_text(TITLE).filter(visible=True)
+	challenge = _challenge(page)
+	missing = '个人资料页面未显示每日签到卡片'
+	try:
+		await page.goto(PROFILE, wait_until='domcontentloaded', timeout=timeout_ms)
+		password = page.locator('input[type=password]:visible')
+		entry = page.get_by_role('button', name=EMAIL_LOGIN)
+		await title.or_(password).or_(entry).or_(challenge).first.wait_for()
+		if not _official(page.url):
+			return _result(account_name, None, '个人资料页面跳转到了其他站点')
+		if await challenge.is_visible():
+			return _result(account_name, None, 'AnyRouter 需要人工验证')
+		path = urlsplit(page.url).path.rstrip('/')
+		inline_login = (
+			page.locator('form, [role="dialog"]')
+			.filter(has=password)
+			.filter(has=page.get_by_role('button', name=LOGIN))
+		)
+		if path in LOGIN_PATHS or (
+			path == '/profile' and not await title.is_visible() and await inline_login.count() == 1
+		):
+			if not account.has_login_credentials():
+				return _result(account_name, False, '会话已失效，AnyRouter 要求重新登录')
+			missing = '普通邮箱登录未完成，请检查账号登录页面'
+			if not await _login(page, account, timeout_ms):
+				if await challenge.is_visible():
+					return _result(account_name, None, 'AnyRouter 登录需要人工验证')
+				return _result(account_name, False, f'{missing}（{await _page_stage(page)}）')
+			await page.goto(PROFILE, wait_until='domcontentloaded', timeout=timeout_ms)
+		missing = '个人资料页面未显示每日签到卡片'
+		await title.or_(challenge).first.wait_for()
+		if await challenge.is_visible():
+			return _result(account_name, None, 'AnyRouter 需要人工验证')
+		if not _official(page.url) or urlsplit(page.url).path.rstrip('/') != '/profile' or await title.count() != 1:
+			return _result(account_name, None, missing)
+
+		pending, done = await _controls(page)
+		missing = '每日签到卡片未提供可确认的当日状态'
+		await pending.or_(done).or_(challenge).first.wait_for()
+		if await challenge.is_visible():
+			return _result(account_name, None, 'AnyRouter 签到需要人工验证')
+		clicked = await done.count() == 0
+		if clicked:
+			if await pending.count() != 1 or not await pending.is_enabled():
+				return _result(account_name, None, missing)
+			missing = '点击签到后未能确认当日签到状态'
+			await pending.click()
+			try:
+				await done.or_(challenge).first.wait_for(timeout=min(timeout_ms, 10_000))
+			except PlaywrightTimeout:
+				pass  # The request may have committed even if its in-page update was lost.
+		elif await done.count() != 1 or await pending.count():
+			return _result(account_name, None, missing)
+		if await challenge.is_visible():
+			return _result(account_name, None, 'AnyRouter 签到需要人工验证')
+
+		missing = '刷新个人资料后未确认今日已签到'
+		await page.reload(wait_until='domcontentloaded', timeout=timeout_ms)
+		await title.or_(challenge).first.wait_for()
+		if await challenge.is_visible():
+			return _result(account_name, None, 'AnyRouter 签到需要人工验证')
+		if _official(page.url) and urlsplit(page.url).path.rstrip('/') == '/profile' and await title.count() == 1:
+			pending, done = await _controls(page)
+			await done.or_(challenge).first.wait_for()
+			if await challenge.is_visible():
+				return _result(account_name, None, 'AnyRouter 签到需要人工验证')
+			if await done.count() == 1 and not await pending.count():
+				label = '已点击签到，刷新后确认今日已签到' if clicked else '此前已签到，刷新后已确认'
+				return _result(account_name, True, label)
+	except Error as exc:
+		try:
+			if await challenge.is_visible():
+				return _result(account_name, None, 'AnyRouter 需要人工验证')
+			missing += f'（{await _page_stage(page)}，{type(exc).__name__}）'
+		except Error:
+			missing += '（浏览器页面已关闭）'
+	return _result(account_name, None, missing)
+
+
+async def check_in_on_profile(account: AccountConfig, account_name: str, provider_config: ProviderConfig):
+	if provider_config.domain.rstrip('/') != ORIGIN:
+		return _result(account_name, False, '此签到页面仅适用于 anyrouter.top')
+	try:
+		async with async_playwright() as playwright:
+			chrome = shutil.which('google-chrome')
+			channel = (
+				'chrome'
+				if not chrome and not await asyncio.to_thread(os.path.isfile, playwright.chromium.executable_path)
+				else None
+			)
+			browser = await playwright.chromium.launch(
+				executable_path=chrome,
+				channel=channel,
+				proxy=get_playwright_proxy(use_proxy=provider_config.use_proxy),
+			)
+			try:
+				context = await browser.new_context(locale='zh-CN')
+				if not account.has_login_credentials():
+					cookies = account.cookies
+					if isinstance(cookies, str):
+						jar = SimpleCookie()
+						jar.load(cookies)
+						cookies = {key: value.value for key, value in jar.items()}
+					session = cookies.get('session') if isinstance(cookies, dict) else None
+					if not isinstance(session, str) or not session:
+						return _result(account_name, False, '缺少 AnyRouter 登录会话')
+					await context.add_cookies([{'name': 'session', 'value': session, 'url': ORIGIN}])
+				page = await context.new_page()
+				return await check_profile_page(page, account, account_name)
+			finally:
+				await browser.close()
+	except (CookieError, Error, OSError, ValueError) as exc:
+		return _result(account_name, False, f'无法打开个人资料页面（{type(exc).__name__}）')

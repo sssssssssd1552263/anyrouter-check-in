@@ -19,6 +19,7 @@ if hasattr(sys.stderr, 'reconfigure'):
 import httpx
 from dotenv import load_dotenv
 
+from utils.anyrouter_profile import check_in_on_profile
 from utils.browser import (
 	BrowserLoginResult,
 	has_session_cookie,
@@ -469,6 +470,8 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		return False, None, None
 
 	print(f'[INFO] {account_name}: Using provider "{account.provider}" ({provider_config.domain})')
+	if account.provider == 'anyrouter' and provider_config.domain.rstrip('/') == 'https://anyrouter.top':
+		return await check_in_on_profile(account, account_name, provider_config)
 	if account.provider == 'agentrouter':
 		try:
 			github_accounts = json.loads(os.getenv('AGENTROUTER_GITHUB_COOKIES', '{}'))

@@ -5,6 +5,11 @@ on:
     - cron: '15 0,6,12 * * *'
   workflow_dispatch:
     inputs:
+      any_only:
+        description: 仅运行 AnyRouter 个人资料页签到
+        required: false
+        default: false
+        type: boolean
       debug:
         description: 开启调试模式（截图 artifact、详细日志）
         required: false
@@ -54,6 +59,7 @@ jobs:
           fonts-ipafont-gothic fonts-wqy-zenhei fonts-tlwg-loma-otf
 
     - name: 缓存 CloakBrowser 二进制
+      if: ${{ !inputs.any_only }}
       uses: actions/cache@v5
       id: cloakbrowser-cache
       with:
@@ -63,11 +69,13 @@ jobs:
           ${{ runner.os }}-cloakbrowser-
 
     - name: 安装 CloakBrowser
+      if: ${{ !inputs.any_only }}
       run: |
         uv run python -m cloakbrowser install
         echo "✅ CloakBrowser 安装完成"
 
     - name: 恢复余额历史缓存
+      if: ${{ !inputs.any_only }}
       uses: actions/cache@v5
       with:
         path: balance_hash.txt
@@ -87,6 +95,7 @@ jobs:
 
     - name: 执行签到
       env:
+        ANY_ONLY: ${{ inputs.any_only && 'true' || 'false' }}
         DEBUG_MODE: ${{ env.DEBUG_MODE }}
         CHECKIN_HEADLESS: false
         CHECKIN_HUMANIZE: true
@@ -122,6 +131,8 @@ jobs:
         from datetime import datetime, timezone
 
         accounts = json.loads(os.environ['ANYROUTER_ACCOUNTS'])
+        if os.environ['ANY_ONLY'] == 'true':
+            accounts = [account for account in accounts if account.get('provider', 'anyrouter') == 'anyrouter']
         print(f'[INFO] AnyRouter check-in date: {datetime.now(timezone.utc).date()} (resets at 08:00 Asia/Shanghai)', flush=True)
         accounts.sort(key=lambda account: account.get('name') != 'Agent-1')
         for account in accounts:

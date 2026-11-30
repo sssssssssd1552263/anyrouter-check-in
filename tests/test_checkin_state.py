@@ -1,4 +1,5 @@
 import asyncio
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -362,6 +363,85 @@ def test_manual_signin_requires_explicit_json_result(payload, expected):
 	client.post.return_value = response
 	provider = ProviderConfig(name='anyrouter', domain='https://provider.test')
 	assert execute_check_in(client, 'test', provider, {}) is expected
+
+
+@pytest.fixture
+async def profile_page():
+	from playwright.async_api import Error, async_playwright
+
+	async with async_playwright() as playwright:
+		try:
+			browser = await playwright.chromium.launch(channel='chrome')
+		except Error as exc:
+			if 'not found' in str(exc) and not os.environ.get('CI'):
+				pytest.skip('Install Google Chrome to run the offline profile tests')
+			raise
+		try:
+			yield await browser.new_page()
+		finally:
+			await browser.close()
+
+
+@pytest.mark.parametrize(('scenario', 'expected', 'expected_clicks'), [
+	('already', True, []),
+	('available', True, ['claim']),
+	('optimistic_only', None, ['claim']),
+	('history_only', None, []),
+	('verification', None, []),
+])
+async def test_anyrouter_profile_uses_current_card_and_persisted_state(profile_page, scenario, expected, expected_clicks):
+	from utils.anyrouter_profile import check_profile_page
+
+	account = AccountConfig(provider='anyrouter', name='Any test', cookies={}, api_user='42')
+	clicks = []
+	profile_loads = []
+
+	async def serve(route):
+		url = route.request.url
+		if url == 'https://anyrouter.top/profile':
+			profile_loads.append(url)
+			done = scenario == 'already' or (scenario == 'available' and 'claim' in clicks)
+			status = '已签到' if done else '未签到'
+			action = '<button id="claim">立即签到</button>'
+			if done:
+				action = '<button id="claim" disabled>已签到</button>'
+			elif scenario == 'history_only':
+				status, action = '', ''
+			challenge = '<div role="dialog">请完成人机验证<button id="verify">验证</button></div>'
+			html = f"""
+				<meta charset="utf-8">
+				<aside><button id="other">签到</button><span>已签到</span></aside>
+				<section>
+				  <header><div><h3>每日签到</h3><span id="badge">{status}</span></div>
+				    <div id="reward">{'今天 +$50' if done else ''}</div>{action}</header>
+				  <div>签到日历<div>昨日<span>已签到</span></div></div>
+				</section>
+				{challenge if scenario == 'verification' else ''}
+			"""
+			html += """<script>
+				document.addEventListener('click', async ({target}) => {
+					if (target.tagName !== 'BUTTON') return;
+					await fetch('/test-click/' + target.id, {method: 'POST'});
+					if (target.id === 'claim') {
+						target.textContent = '已签到';
+						target.disabled = true;
+						document.querySelector('#badge').textContent = '已签到';
+						document.querySelector('#reward').textContent = '今天 +$50';
+					}
+				});
+			</script>"""
+			await route.fulfill(content_type='text/html; charset=utf-8', body=html)
+		elif url.startswith('https://anyrouter.top/test-click/') and route.request.method == 'POST':
+			clicks.append(url.rsplit('/', 1)[-1])
+			await route.fulfill(status=204)
+		else:
+			await route.abort()
+
+	await profile_page.route('**/*', serve)
+	result, _, _ = await check_profile_page(profile_page, account, 'Any test', timeout_ms=1500)
+	assert result is expected
+	assert clicks == expected_clicks
+	assert len(profile_loads) >= (2 if expected_clicks else 1)
 
 
 def test_user_info_success_without_login_cannot_confirm_signin(monkeypatch):
