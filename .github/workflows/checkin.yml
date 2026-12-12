@@ -102,6 +102,7 @@ jobs:
         CHECKIN_WAIT_TIMEOUT_MS: 120000
         ANYROUTER_ACCOUNTS: ${{ secrets.ANYROUTER_ACCOUNTS }}
         AGENTROUTER_GITHUB_COOKIES: ${{ secrets.AGENTROUTER_GITHUB_COOKIES }}
+        AGENTROUTER_GITHUB_COOKIES_431350: ${{ secrets.AGENTROUTER_GITHUB_COOKIES_431350_V2 }}
         AGENTROUTER_GITHUB_COOKIES_609871: ${{ secrets.AGENTROUTER_GITHUB_COOKIES_609871 }}
         AGENTROUTER_GITHUB_COOKIES_582845: ${{ secrets.AGENTROUTER_GITHUB_COOKIES_582845 }}
         PROVIDERS: '{"anyrouter":{"domain":"https://anyrouter.top","use_proxy":true},"agentrouter":{"domain":"https://agentrouter.org","use_proxy":true}}'
