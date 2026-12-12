@@ -307,6 +307,7 @@ async def login_with_github_cookies(
 			if received.done() or (url.scheme, url.netloc) != (origin.scheme, origin.netloc) or url.path != '/api/oauth/github':
 				return
 			callback_result = (False, None, None)
+			payload = None
 			try:
 				if parse_qs(url.query, keep_blank_values=True).get('mode', ['login']) != ['login']:
 					raise ValueError('OAuth login mode required')
@@ -327,8 +328,17 @@ async def login_with_github_cookies(
 				elif data.get('checked_in') is False:
 					outcome = 'no_reward'
 				callback_result = (outcome, None, info)
-			except Exception:
-				print(f'[FAILED] {account_name}: GitHub OAuth response rejected')
+			except Exception as exc:
+				payload_info = payload if isinstance(payload, dict) else {}
+				data_info = payload_info.get('data') if isinstance(payload_info.get('data'), dict) else {}
+				message = re.sub(r'[^A-Za-z0-9 _.:/-]', '?', str(payload_info.get('message', '')))[:80]
+				print(
+					f'[FAILED] {account_name}: GitHub OAuth response rejected '
+					f'(reason={type(exc).__name__}, http={response.status}, '
+					f'success={payload_info.get("success")!r}, message={message!r}, '
+					f'expected_id={api_user}, received_id={data_info.get("id")!r}, '
+					f'checked_in={data_info.get("checked_in")!r})'
+				)
 			if not received.done():
 				received.set_result(callback_result)
 
