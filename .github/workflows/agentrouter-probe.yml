@@ -1,0 +1,47 @@
+name: AgentRouter Extra Account Probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 10
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUNBUFFERED: '1'
+      CHECKIN_HEADLESS: 'false'
+      CHECKIN_HUMANIZE: 'true'
+      CHECKIN_WAIT_TIMEOUT_MS: '120000'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
+        with:
+          version: latest
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: uv sync --frozen
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb fonts-noto-color-emoji fonts-freefont-ttf fonts-unifont \
+            fonts-ipafont-gothic fonts-wqy-zenhei fonts-tlwg-loma-otf
+      - name: Install CloakBrowser
+        run: uv run python -m cloakbrowser install
+      - name: Configure proxy
+        env:
+          PROXY_SUBSCRIPTION_URL: ${{ secrets.PROXY_SUBSCRIPTION_URL }}
+          PROXY_TEST_URL: https://www.google.com/generate_204
+          MIHOMO_VERSION: v1.19.27
+          PROXY_REQUIRED: 'true'
+        run: bash scripts/setup_mihomo_proxy.sh
+      - name: Probe AgentRouter identity
+        env:
+          AGENTROUTER_PROBE_GITHUB_COOKIES: ${{ secrets.AGENTROUTER_PROBE_GITHUB_COOKIES }}
+        run: xvfb-run -a --server-args="-screen 0 1920x1080x24" uv run python scripts/probe_agentrouter_github.py
