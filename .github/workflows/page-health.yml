@@ -1,0 +1,73 @@
+name: 签到页面连通性和回归测试
+
+on:
+  push:
+    branches: [fix/profile-navigation]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  page-health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
+        with:
+          enable-cache: false
+      - run: uv sync --frozen
+      - name: 使用全新浏览器访问两个站点（无账号、无代理、不提交表单）
+        run: |
+          uv run --frozen python - <<'PY'
+          import asyncio
+          import re
+          from time import monotonic
+          from urllib.parse import urlsplit
+
+          from playwright.async_api import Error, TimeoutError, async_playwright
+
+          async def visit(browser, site, url):
+              page = await browser.new_page(locale='zh-CN')
+              start = monotonic()
+              result = 'unknown'
+              try:
+                  response = await page.goto(url, wait_until='domcontentloaded', timeout=30000)
+                  same_site = urlsplit(page.url).netloc == urlsplit(url).netloc
+                  status = response.status if response else 0
+                  result = f'HTTP={status} same_site={same_site}'
+                  return same_site and 200 <= status < 400
+              except TimeoutError:
+                  result = 'navigation timeout'
+              except Error as exc:
+                  code = re.search(r'net::ERR_[A-Z0-9_]+', str(exc))
+                  result = code.group() if code else 'browser error'
+              finally:
+                  print(f'{site} {result} elapsed={monotonic()-start:.1f}s', flush=True)
+                  await page.close()
+              return False
+
+          async def main():
+              async with async_playwright() as pw:
+                  browser = await pw.chromium.launch(channel='chrome')
+                  try:
+                      results = await asyncio.gather(
+                          visit(browser, 'AnyRouter', 'https://anyrouter.top/profile'),
+                          visit(browser, 'AgentRouter', 'https://agentrouter.org/'),
+                      )
+                  finally:
+                      await browser.close()
+                  if not all(results):
+                      raise SystemExit('Some public pages were unavailable from the runner')
+
+          asyncio.run(main())
+          PY
+      - name: 离线验证页面错误处理
+        if: ${{ !cancelled() }}
+        run: uv run --frozen pytest tests/test_checkin_state.py -k 'anyrouter_profile or profile_navigation' -q -o addopts=''
