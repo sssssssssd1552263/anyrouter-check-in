@@ -382,6 +382,65 @@ async def profile_page():
 			await browser.close()
 
 
+@pytest.mark.parametrize('failure', ['timeout', 'connection_reset'])
+async def test_anyrouter_profile_retries_transient_initial_navigation(monkeypatch, failure):
+	from playwright.async_api import Error
+	from playwright.async_api import TimeoutError as PlaywrightTimeout
+	from utils.anyrouter_profile import PROFILE, open_profile
+
+	first_error = (
+		PlaywrightTimeout('Timeout 120000ms exceeded')
+		if failure == 'timeout'
+		else Error('net::ERR_CONNECTION_RESET')
+	)
+	page = Mock()
+	page.is_closed.return_value = False
+	page.goto = AsyncMock(side_effect=[first_error, Mock(status=200)])
+	sleep = AsyncMock()
+	monkeypatch.setattr('utils.anyrouter_profile.asyncio.sleep', sleep)
+
+	response = await open_profile(page, timeout_ms=120_000)
+
+	assert response.status == 200
+	assert page.goto.await_args_list == [
+		call(PROFILE, wait_until='domcontentloaded', timeout=120_000),
+		call(PROFILE, wait_until='domcontentloaded', timeout=120_000),
+	]
+	sleep.assert_awaited_once_with(2)
+
+
+async def test_anyrouter_profile_retries_transient_http_response(monkeypatch):
+	from utils.anyrouter_profile import open_profile
+
+	page = Mock()
+	page.goto = AsyncMock(side_effect=[Mock(status=502), Mock(status=200)])
+	sleep = AsyncMock()
+	monkeypatch.setattr('utils.anyrouter_profile.asyncio.sleep', sleep)
+
+	response = await open_profile(page, timeout_ms=120_000)
+
+	assert response.status == 200
+	assert page.goto.await_count == 2
+	sleep.assert_awaited_once_with(2)
+
+
+async def test_anyrouter_profile_does_not_retry_rejected_navigation(monkeypatch):
+	from playwright.async_api import Error
+	from utils.anyrouter_profile import open_profile
+
+	page = Mock()
+	page.is_closed.return_value = False
+	page.goto = AsyncMock(side_effect=Error('net::ERR_CERT_AUTHORITY_INVALID'))
+	sleep = AsyncMock()
+	monkeypatch.setattr('utils.anyrouter_profile.asyncio.sleep', sleep)
+
+	with pytest.raises(Error, match='ERR_CERT_AUTHORITY_INVALID'):
+		await open_profile(page, timeout_ms=120_000)
+
+	page.goto.assert_awaited_once()
+	sleep.assert_not_awaited()
+
+
 @pytest.mark.parametrize(('scenario', 'expected', 'expected_clicks'), [
 	('already', True, []),
 	('available', True, ['claim']),

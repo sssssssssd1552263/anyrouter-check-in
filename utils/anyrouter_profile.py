@@ -9,7 +9,7 @@ import shutil
 from http.cookies import CookieError, SimpleCookie
 from urllib.parse import urlsplit
 
-from playwright.async_api import Error, Page, async_playwright
+from playwright.async_api import Error, Page, Response, async_playwright
 from playwright.async_api import TimeoutError as PlaywrightTimeout
 
 from utils.config import AccountConfig, ProviderConfig
@@ -17,6 +17,19 @@ from utils.proxy import get_playwright_proxy
 
 ORIGIN = 'https://anyrouter.top'
 PROFILE = ORIGIN + '/profile'
+TRANSIENT_ERRORS = {
+	'ERR_CONNECTION_CLOSED',
+	'ERR_CONNECTION_RESET',
+	'ERR_CONNECTION_TIMED_OUT',
+	'ERR_EMPTY_RESPONSE',
+	'ERR_INTERNET_DISCONNECTED',
+	'ERR_NETWORK_CHANGED',
+	'ERR_PROXY_CONNECTION_FAILED',
+	'ERR_SOCKS_CONNECTION_FAILED',
+	'ERR_TIMED_OUT',
+	'ERR_TUNNEL_CONNECTION_FAILED',
+}
+TRANSIENT_HTTP_STATUSES = {408, 425, 429, 500, 502, 503, 504}
 TITLE = re.compile(r'^(每日签到|Daily check[ -]?in)$', re.I)
 PENDING = re.compile(r'^(立即签到|签到|签到领取|今日签到|Check[ -]?in(?: now| today)?)$', re.I)
 DONE = re.compile(r'^(已签到|(?:今日|今天)已签到|(?:Already )?Checked[ -]in(?: today)?)$', re.I)
@@ -36,6 +49,31 @@ HUMAN = re.compile(
 def _official(url: str) -> bool:
 	parts = urlsplit(url)
 	return parts.scheme == 'https' and parts.netloc.lower() in ('anyrouter.top', 'anyrouter.top:443')
+
+
+def browser_error_code(exc: Error) -> str:
+	"""Never log the browser's call log, URLs, or form values."""
+	match = re.search(r'\bnet::(ERR_[A-Z0-9_]{1,60})\b', str(exc))
+	return match[1] if match else type(exc).__name__
+
+
+async def open_profile(page: Page, *, timeout_ms: int) -> Response | None:
+	"""Retry one transient failure during the initial GET, before any interaction."""
+	for attempt in range(2):
+		try:
+			response = await page.goto(PROFILE, wait_until='domcontentloaded', timeout=timeout_ms)
+			if attempt == 0 and response is not None and response.status in TRANSIENT_HTTP_STATUSES:
+				print(f'[WARN] 个人资料页首次返回 HTTP {response.status}，重试一次')
+				await asyncio.sleep(2)
+				continue
+			return response
+		except Error as exc:
+			code = browser_error_code(exc)
+			transient = isinstance(exc, PlaywrightTimeout) or code in TRANSIENT_ERRORS
+			if attempt == 1 or not transient or page.is_closed():
+				raise
+			print(f'[WARN] 个人资料页首次连接失败（{code}），重试一次')
+			await asyncio.sleep(2)
 
 
 def _challenge(page: Page):
@@ -149,9 +187,12 @@ async def check_profile_page(page: Page, account: AccountConfig, account_name: s
 	page.set_default_timeout(timeout_ms)
 	title = page.get_by_text(TITLE).filter(visible=True)
 	challenge = _challenge(page)
-	missing = '个人资料页面未显示每日签到卡片'
+	missing = '个人资料页加载失败'
 	try:
-		await page.goto(PROFILE, wait_until='domcontentloaded', timeout=timeout_ms)
+		response = await open_profile(page, timeout_ms=timeout_ms)
+		if response is not None and response.status >= 400:
+			return _result(account_name, None, f'{missing}（HTTP {response.status}）')
+		missing = '个人资料页面未显示每日签到卡片'
 		password = page.locator('input[type=password]:visible')
 		entry = page.get_by_role('button', name=EMAIL_LOGIN)
 		await title.or_(password).or_(entry).or_(challenge).first.wait_for()
@@ -220,9 +261,9 @@ async def check_profile_page(page: Page, account: AccountConfig, account_name: s
 		try:
 			if await challenge.is_visible():
 				return _result(account_name, None, 'AnyRouter 需要人工验证')
-			missing += f'（{await _page_stage(page)}，{type(exc).__name__}）'
+			missing += f'（{await _page_stage(page)}，{browser_error_code(exc)}）'
 		except Error:
-			missing += '（浏览器页面已关闭）'
+			missing += f'（浏览器页面状态不可用，{browser_error_code(exc)}）'
 	return _result(account_name, None, missing)
 
 
