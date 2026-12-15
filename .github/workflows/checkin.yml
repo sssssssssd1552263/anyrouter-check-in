@@ -105,6 +105,8 @@ jobs:
         AGENTROUTER_GITHUB_COOKIES_431350: ${{ secrets.AGENTROUTER_GITHUB_COOKIES_431350_V2 }}
         AGENTROUTER_GITHUB_COOKIES_609871: ${{ secrets.AGENTROUTER_GITHUB_COOKIES_609871 }}
         AGENTROUTER_GITHUB_COOKIES_582845: ${{ secrets.AGENTROUTER_GITHUB_COOKIES_582845 }}
+        AGENTROUTER_EXTRA_ACCOUNTS: ${{ secrets.AGENTROUTER_EXTRA_ACCOUNTS }}
+        AGENTROUTER_GITHUB_COOKIES_EXTRA: ${{ secrets.AGENTROUTER_GITHUB_COOKIES_EXTRA }}
         PROVIDERS: '{"anyrouter":{"domain":"https://anyrouter.top","use_proxy":true},"agentrouter":{"domain":"https://agentrouter.org","use_proxy":true}}'
         DINGDING_WEBHOOK: ${{ secrets.DINGDING_WEBHOOK }}
         EMAIL_USER: ${{ secrets.EMAIL_USER }}
@@ -131,6 +133,32 @@ jobs:
         from datetime import datetime, timezone
 
         accounts = json.loads(os.environ['ANYROUTER_ACCOUNTS'])
+        extra_accounts = json.loads(os.getenv('AGENTROUTER_EXTRA_ACCOUNTS', '') or '[]')
+        if isinstance(extra_accounts, dict):
+            extra_accounts = [extra_accounts]
+        if not isinstance(extra_accounts, list):
+            raise ValueError('AGENTROUTER_EXTRA_ACCOUNTS must contain a JSON object or array')
+        known_api_users = {str(account.get('api_user')) for account in accounts}
+        for extra_account in extra_accounts:
+            if not isinstance(extra_account, dict) or extra_account.get('provider') != 'agentrouter':
+                raise ValueError('Only AgentRouter accounts are allowed in AGENTROUTER_EXTRA_ACCOUNTS')
+            api_user = str(extra_account.get('api_user', '')).strip()
+            if not api_user:
+                raise ValueError('AgentRouter extra account api_user is required')
+            if api_user in known_api_users:
+                accounts = [extra_account if str(account.get('api_user')) == api_user else account for account in accounts]
+            else:
+                accounts.append(extra_account)
+                known_api_users.add(api_user)
+        extra_github_cookies = json.loads(os.getenv('AGENTROUTER_GITHUB_COOKIES_EXTRA', '') or '{}')
+        if not isinstance(extra_github_cookies, dict):
+            raise ValueError('AGENTROUTER_GITHUB_COOKIES_EXTRA must contain a JSON object')
+        if extra_github_cookies:
+            github_cookies = json.loads(os.getenv('AGENTROUTER_GITHUB_COOKIES', '{}'))
+            if not isinstance(github_cookies, dict):
+                raise ValueError('AGENTROUTER_GITHUB_COOKIES must contain a JSON object')
+            github_cookies.update({str(key): value for key, value in extra_github_cookies.items()})
+            os.environ['AGENTROUTER_GITHUB_COOKIES'] = json.dumps(github_cookies)
         if os.environ['ANY_ONLY'] == 'true':
             accounts = [account for account in accounts if account.get('provider', 'anyrouter') == 'anyrouter']
         print(f'[INFO] AnyRouter check-in date: {datetime.now(timezone.utc).date()} (resets at 08:00 Asia/Shanghai)', flush=True)
