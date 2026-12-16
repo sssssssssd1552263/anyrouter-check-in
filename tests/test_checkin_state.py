@@ -543,6 +543,21 @@ async def test_github_login_uses_account_specific_state(monkeypatch, refresh):
 	login.assert_awaited_once_with('Agent test', provider, '123', refresh or github_cookies)
 
 
+async def test_github_login_retries_one_transient_failure(monkeypatch):
+	import json
+	provider = ProviderConfig(name='agentrouter', domain='https://provider.test', sign_in_path=None)
+	account = AccountConfig(cookies={'session': 'old'}, api_user='123', provider='agentrouter', name='Agent test')
+	monkeypatch.setenv('AGENTROUTER_GITHUB_COOKIES', json.dumps({'123': 'user_session=private'}))
+	login = AsyncMock(side_effect=[(False, None, None), (True, None, None)])
+	sleep = AsyncMock()
+	monkeypatch.setattr('checkin.login_with_github_cookies', login)
+	monkeypatch.setattr('checkin.asyncio.sleep', sleep)
+
+	assert await check_in_account(account, 0, AppConfig(providers={'agentrouter': provider})) == (True, None, None)
+	assert login.await_count == 2
+	sleep.assert_awaited_once_with(8)
+
+
 async def test_fresh_login_without_reward_is_healthy_but_not_counted_as_credited(monkeypatch, capsys):
 	account = AccountConfig(cookies={}, name='Agent test', provider='agentrouter')
 	monkeypatch.setattr('checkin.is_debug_enabled', lambda: False)

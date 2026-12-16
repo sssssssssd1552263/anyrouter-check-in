@@ -485,6 +485,13 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		if refreshed_cookies:
 			github_accounts[str(account.api_user)] = refreshed_cookies
 		if str(account.api_user) in github_accounts:
+			login_result = await login_with_github_cookies(
+				account_name, provider_config, account.api_user, github_accounts[str(account.api_user)]
+			)
+			if login_result[0] is not False:
+				return login_result
+			print(f'[WARN] {account_name}: GitHub OAuth failed, retrying once after 8 seconds')
+			await asyncio.sleep(8)
 			return await login_with_github_cookies(
 				account_name, provider_config, account.api_user, github_accounts[str(account.api_user)]
 			)
