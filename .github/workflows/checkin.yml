@@ -1,8 +1,8 @@
 name: AnyRouter 自动签到
 on:
   schedule:
-    # 北京时间 08:15、14:15、20:15，避开 08:00 刷新前。
-    - cron: '15 0,6,12 * * *'
+    # 北京时间 08:15、14:15、20:15、23:15，避开 08:00 刷新前。
+    - cron: '15 0,6,12,15 * * *'
   workflow_dispatch:
     inputs:
       any_only:
