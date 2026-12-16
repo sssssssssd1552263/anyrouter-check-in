@@ -20,6 +20,9 @@ jobs:
   checkin:
     runs-on: ubuntu-latest
     environment: production
+    concurrency:
+      group: anyrouter-check-in
+      cancel-in-progress: false
     env:
       PYTHONIOENCODING: utf-8
       PYTHONUNBUFFERED: 1
