@@ -5,9 +5,16 @@ on:
     # Beijing time: every two hours, from 00:45 through 22:45.
     - cron: '45 */2 * * *'
   workflow_dispatch:
+    inputs:
+      force_checkin:
+        description: 忽略今日成功记录，强制触发一次完整签到
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
+  actions: write
 
 concurrency:
   group: iop-manuscript-monitor
@@ -64,3 +71,71 @@ jobs:
         with:
           path: .iop-monitor/state.json
           key: iop-state-v1-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: 云端备用触发今日签到
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          FORCE_CHECKIN: ${{ inputs.force_checkin && 'true' || 'false' }}
+        run: |
+          python3 - <<'PY'
+          import datetime as dt
+          import json
+          import os
+          import urllib.error
+          import urllib.request
+
+          repository = os.environ['GITHUB_REPOSITORY']
+          token = os.environ['GH_TOKEN']
+          force = os.environ.get('FORCE_CHECKIN') == 'true'
+          api = f'https://api.github.com/repos/{repository}'
+          headers = {
+              'Authorization': f'Bearer {token}',
+              'Accept': 'application/vnd.github+json',
+              'X-GitHub-Api-Version': '2022-11-28',
+              'Content-Type': 'application/json',
+              'User-Agent': 'iop-monitor-checkin-backup',
+          }
+
+          def request(method, url, payload=None):
+              data = json.dumps(payload).encode('utf-8') if payload is not None else None
+              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as response:
+                      return response.status, response.read()
+              except urllib.error.HTTPError as exc:
+                  return exc.code, exc.read()
+
+          def main():
+              today = dt.datetime.now(dt.timezone.utc).date()
+              if not force:
+                  status, body = request(
+                      'GET', f'{api}/actions/workflows/checkin.yml/runs?branch=main&per_page=30'
+                  )
+                  if status != 200:
+                      raise SystemExit(f'Cannot read check-in runs: HTTP {status}')
+                  runs = json.loads(body).get('workflow_runs', [])
+                  active = [run for run in runs if run.get('status') != 'completed']
+                  if active:
+                      print(f'Check-in already active: {active[0]["id"]}', flush=True)
+                      return
+                  successful_today = [
+                      run for run in runs
+                      if run.get('conclusion') == 'success' and str(run.get('created_at', ''))[:10] >= today.isoformat()
+                  ]
+                  if successful_today:
+                      print(f'Today check-in already succeeded: {successful_today[0]["id"]}', flush=True)
+                      return
+
+              status, body = request(
+                  'POST',
+                  f'{api}/actions/workflows/checkin.yml/dispatches',
+                  {'ref': 'main', 'inputs': {'any_only': False, 'debug': False}},
+              )
+              if status != 204:
+                  raise SystemExit(f'Dispatch failed: HTTP {status}')
+              print(f'Full check-in dispatched from cloud backup for {today.isoformat()}', flush=True)
+
+          main()
+          PY
