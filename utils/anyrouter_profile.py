@@ -174,15 +174,26 @@ def _masked_email(email: str | None) -> str:
 	return f'{local[:2]}***@{domain}'
 
 
-async def _visible_login_error(page: Page) -> str:
+async def _visible_alerts(page: Page) -> list[str]:
 	locator = page.locator(
-		'[role="alert"], [data-sonner-toast], [aria-live="assertive"], [aria-live="polite"]'
+		'[role="alert"], [data-sonner-toast], [aria-live="assertive"], [aria-live="polite"], [data-slot="form-message"]'
 	).filter(visible=True)
+	results: list[str] = []
 	try:
 		for text in await locator.all_inner_texts():
 			cleaned = _safe_error_text(text)
-			if cleaned and LOGIN_ERROR.search(cleaned):
-				return cleaned
+			if cleaned and cleaned not in results:
+				results.append(cleaned)
+	except Error:
+		return []
+	return results
+
+
+async def _visible_login_error(page: Page) -> str:
+	for cleaned in await _visible_alerts(page):
+		if LOGIN_ERROR.search(cleaned):
+			return cleaned
+	try:
 		body = await page.locator('body').inner_text()
 	except Error:
 		return ''
@@ -237,18 +248,101 @@ async def _login(page: Page, account: AccountConfig, timeout_ms: int) -> tuple[b
 			checked = (await consent.get_attribute('aria-checked')) == 'true'
 		if not checked:
 			await consent.click()
-	await submit.click()
-	loop = asyncio.get_running_loop()
-	deadline = loop.time() + timeout_ms / 1000
-	while True:
-		if not await password.is_visible():
-			break
-		error = await _visible_login_error(page)
-		if error:
-			return False, f'登录页提示：{error}'
-		if loop.time() >= deadline:
-			return False, f'提交后等待页面跳转超时（{timeout_ms // 1000}秒）'
-		await asyncio.sleep(0.5)
+
+	login_state: dict[str, object] = {'sent': False, 'error': '', 'status': None, 'summary': ''}
+	tasks: set[asyncio.Task] = set()
+
+	def _is_login_api(url: str) -> bool:
+		parts = urlsplit(url)
+		return _official(url) and parts.path.rstrip('/') == '/api/user/login'
+
+	def _on_request(req):
+		if req.method == 'POST' and _is_login_api(req.url):
+			login_state['sent'] = True
+
+	def _on_request_failed(req):
+		if req.method == 'POST' and _is_login_api(req.url):
+			login_state['sent'] = True
+			failure = _safe_error_text(str(req.failure or 'requestfailed'))
+			login_state['error'] = f'登录请求失败（{failure}）'
+
+	async def _inspect_response(resp: Response):
+		if resp.request.method != 'POST' or not _is_login_api(resp.url):
+			return
+		login_state['sent'] = True
+		login_state['status'] = resp.status
+		ctype = (resp.headers.get('content-type') or '').split(';', 1)[0].strip().lower()
+		try:
+			body = await resp.text()
+		except Error:
+			body = ''
+		if 'json' in ctype:
+			import json as _json
+			try:
+				data = _json.loads(body)
+			except ValueError:
+				login_state['error'] = f'登录接口返回无效JSON（HTTP {resp.status}）'
+				return
+			success = data.get('success') is True
+			code = _safe_error_text(str(data.get('code') or ''))
+			msg = _safe_error_text(str(data.get('message') or data.get('msg') or ''))
+			login_state['summary'] = f'HTTP {resp.status}, success={success}, code={code}, msg={msg}'
+			if not success or resp.status >= 400:
+				detail = ' / '.join(p for p in (f'HTTP {resp.status}', code, msg) if p)
+				login_state['error'] = f'登录接口拒绝（{detail}）'
+		else:
+			waf = 'WAF验证页(acw_sc__v2)' if ('acw_sc__v2' in body or 'arg1=' in body) else f'非JSON({ctype or "unknown"}, {len(body)}B)'
+			login_state['summary'] = f'HTTP {resp.status}, {waf}'
+			login_state['error'] = f'登录接口异常响应（HTTP {resp.status}，{waf}）'
+
+	def _on_response(resp: Response):
+		if resp.request.method == 'POST' and _is_login_api(resp.url):
+			task = asyncio.create_task(_inspect_response(resp))
+			tasks.add(task)
+			task.add_done_callback(tasks.discard)
+
+	page.on('request', _on_request)
+	page.on('requestfailed', _on_request_failed)
+	page.on('response', _on_response)
+	try:
+		await submit.click()
+		loop = asyncio.get_running_loop()
+		start = loop.time()
+		deadline = start + timeout_ms / 1000
+		no_req_deadline = start + min(20.0, timeout_ms / 1000)
+		while True:
+			if not await password.is_visible():
+				break
+			error = await _visible_login_error(page)
+			if error:
+				return False, f'登录页提示：{error}'
+			if login_state['error']:
+				await asyncio.sleep(0.5)
+				if not await password.is_visible():
+					break
+				return False, str(login_state['error'])
+			now = loop.time()
+			if not login_state['sent'] and now >= no_req_deadline:
+				alerts = await _visible_alerts(page)
+				extra = f'，页面提示：{" | ".join(alerts[:3])}' if alerts else ''
+				return False, f'点击登录后未发出登录请求{extra}'
+			if now >= deadline:
+				alerts = await _visible_alerts(page)
+				parts = [f'提交后等待页面跳转超时（{timeout_ms // 1000}秒）']
+				if login_state['summary']:
+					parts.append(f'接口：{login_state["summary"]}')
+				elif login_state['sent']:
+					parts.append('接口：已发送但无响应')
+				if alerts:
+					parts.append(f'页面提示：{" | ".join(alerts[:3])}')
+				return False, '，'.join(parts)
+			await asyncio.sleep(0.5)
+	finally:
+		page.remove_listener('request', _on_request)
+		page.remove_listener('requestfailed', _on_request_failed)
+		page.remove_listener('response', _on_response)
+		if tasks:
+			await asyncio.gather(*tasks, return_exceptions=True)
 	if not _official(page.url) or await _challenge(page).is_visible():
 		return False, '登录后页面状态异常或需要人工验证'
 	return True, ''
