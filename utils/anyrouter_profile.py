@@ -358,16 +358,16 @@ async def check_in_on_profile(account: AccountConfig, account_name: str, provide
 			)
 			try:
 				context = await browser.new_context(locale='zh-CN')
-				if not account.has_login_credentials():
-					cookies = account.cookies
-					if isinstance(cookies, str):
-						jar = SimpleCookie()
-						jar.load(cookies)
-						cookies = {key: value.value for key, value in jar.items()}
-					session = cookies.get('session') if isinstance(cookies, dict) else None
-					if not isinstance(session, str) or not session:
-						return _result(account_name, False, '缺少 AnyRouter 登录会话')
+				cookies = account.cookies
+				if isinstance(cookies, str):
+					jar = SimpleCookie()
+					jar.load(cookies)
+					cookies = {key: value.value for key, value in jar.items()}
+				session = cookies.get('session') if isinstance(cookies, dict) else None
+				if isinstance(session, str) and session:
 					await context.add_cookies([{'name': 'session', 'value': session, 'url': ORIGIN}])
+				elif not account.has_login_credentials():
+					return _result(account_name, False, '缺少 AnyRouter 登录会话')
 				page = await context.new_page()
 				timeout_ms = int(os.getenv('CHECKIN_WAIT_TIMEOUT_MS', '30000'))
 				return await check_profile_page(page, account, account_name, timeout_ms=timeout_ms)
