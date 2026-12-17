@@ -79,7 +79,7 @@ async def open_profile(page: Page, *, timeout_ms: int) -> Response | None:
 def _challenge(page: Page):
 	interactive = page.locator(
 		'input[autocomplete="one-time-code"], iframe[src*="recaptcha"][src*="/anchor"], '
-		'iframe[src*="hcaptcha.com"][src*="checkbox"], iframe[src*="challenges.cloudflare.com"][src*="/turnstile/"], '
+		'iframe[src*="hcaptcha.com"][src*="checkbox"], iframe[src*="challenges.cloudflare.com"], .cf-turnstile, '
 		'iframe[title*="security challenge" i], iframe[title*="安全质询"]'
 	)
 	return page.get_by_text(HUMAN).or_(interactive).filter(visible=True).first
@@ -151,7 +151,8 @@ LOGIN_ERROR = re.compile(
 	r'(?:登录|验证)失败|验证码.{0,8}(?:错误|不正确|无效|过期|必填|为空)|请输入.{0,8}验证码|'
 	r'人机验证|安全验证|请完成.{0,5}验证|尝试次数|操作频繁|请求频繁|稍后再试|暂时无法|'
 	r'incorrect|invalid password|login failed|banned|locked|too many|verification code|captcha|disabled|not found|not exist|'
-	r'legal terms|agree to|user agreement|privacy policy|同意.{0,10}(?:协议|条款)|隐私政策',
+	r'legal terms|agree to|user agreement|privacy policy|同意.{0,10}(?:协议|条款)|隐私政策|'
+	r'human check|human verification|turnstile|security check|wait a moment|initializ|人机|安全校验',
 	re.I,
 )
 EMAIL_PATTERN = re.compile(r'[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}')
