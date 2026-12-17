@@ -503,6 +503,74 @@ async def test_anyrouter_profile_uses_current_card_and_persisted_state(profile_p
 	assert len(profile_loads) >= (2 if expected_clicks else 1)
 
 
+@pytest.mark.parametrize('scenario', ['ok_logout', 'session_limit'])
+async def test_anyrouter_profile_password_login_logout_and_session_limit(profile_page, scenario):
+	import json
+	from utils.anyrouter_profile import check_profile_page
+
+	account = AccountConfig(provider='anyrouter', name='Any pw', cookies={}, email='user1', password='secret')
+	logged_in = False
+	logout_sids = []
+
+	async def serve(route):
+		nonlocal logged_in
+		url = route.request.url
+		if url == 'https://anyrouter.top/profile' and not logged_in:
+			await route.fulfill(status=302, headers={'location': 'https://anyrouter.top/sign-in'})
+		elif url == 'https://anyrouter.top/sign-in':
+			html = """
+				<meta charset="utf-8">
+				<form id="f">
+					<input name="username" type="text" />
+					<input name="password" type="password" />
+					<button type="submit">登录</button>
+				</form>
+				<script>
+					document.querySelector('#f').addEventListener('submit', async (e) => {
+						e.preventDefault();
+						const r = await fetch('/api/user/login?turnstile=', {method: 'POST'});
+						const j = await r.json();
+						if (j.success) location.href = '/dashboard';
+					});
+				</script>
+			"""
+			await route.fulfill(content_type='text/html; charset=utf-8', body=html)
+		elif url.startswith('https://anyrouter.top/api/user/login') and route.request.method == 'POST':
+			if scenario == 'session_limit':
+				await route.fulfill(
+					status=409,
+					content_type='application/json',
+					body=json.dumps({'success': False, 'code': 'AUTH_SESSION_LIMIT', 'message': 'Conflict'}),
+				)
+			else:
+				logged_in = True
+				await route.fulfill(
+					status=200,
+					content_type='application/json',
+					body=json.dumps({'success': True, 'data': {'session': {'sid': 'sid-123'}}}),
+				)
+		elif url == 'https://anyrouter.top/dashboard':
+			await route.fulfill(content_type='text/html; charset=utf-8', body='<div>Dashboard</div>')
+		elif url == 'https://anyrouter.top/profile' and logged_in:
+			html = '<meta charset="utf-8"><section><header><h3>每日签到</h3><button disabled>已签到</button></header></section>'
+			await route.fulfill(content_type='text/html; charset=utf-8', body=html)
+		elif url == 'https://anyrouter.top/api/user/auth/logout' and route.request.method == 'POST':
+			logout_sids.append(route.request.headers.get('x-auth-session'))
+			await route.fulfill(status=200, content_type='application/json', body='{"success":true}')
+		else:
+			await route.abort()
+
+	await profile_page.route('**/*', serve)
+	result, _, detail = await check_profile_page(profile_page, account, 'Any pw', timeout_ms=3000)
+	if scenario == 'session_limit':
+		assert result is False
+		assert 'AUTH_SESSION_LIMIT' in detail['error']
+		assert logout_sids == []
+	else:
+		assert result is True
+		assert logout_sids == ['sid-123']
+
+
 def test_user_info_success_without_login_cannot_confirm_signin(monkeypatch):
 	from checkin import run_check_in_requests
 	provider = ProviderConfig(name='agentrouter', domain='https://provider.test', sign_in_path=None)

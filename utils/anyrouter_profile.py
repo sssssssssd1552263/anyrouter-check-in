@@ -204,20 +204,53 @@ async def _visible_login_error(page: Page) -> str:
 	return ''
 
 
-async def _login(page: Page, account: AccountConfig, timeout_ms: int) -> tuple[bool, str]:
+async def _logout_session(page: Page, sid: str | None) -> None:
+	"""Revoke the password-login session after check-in so repeated runs never hit AUTH_SESSION_LIMIT."""
+	if page.is_closed() or not _official(page.url):
+		return
+	try:
+		await page.evaluate(
+			"""async (sid) => {
+				try {
+					const postLogout = (s) => fetch('/api/user/auth/logout', {
+						method: 'POST',
+						credentials: 'include',
+						headers: s ? {'X-Auth-Session': s} : {},
+					});
+					let res = await postLogout(sid || '');
+					if (res.status === 409) {
+						const ref = await fetch('/api/user/auth/refresh', {method: 'POST', credentials: 'include'});
+						const data = await ref.json().catch(() => null);
+						const freshSid = data?.data?.session?.sid || '';
+						if (freshSid) {
+							res = await postLogout(freshSid);
+						}
+					}
+					return res.status;
+				} catch {
+					return 0;
+				}
+			}""",
+			sid or '',
+		)
+	except Error:
+		pass
+
+
+async def _login(page: Page, account: AccountConfig, timeout_ms: int) -> tuple[bool, str, str | None]:
 	"""Submit one first-party password form. Interactive verification is handled by the account holder."""
 	password = page.locator('input[type=password]:visible')
 	if not await password.count():
 		entry = page.get_by_role('button', name=EMAIL_LOGIN)
 		if await entry.count() != 1:
-			return False, '未找到邮箱登录入口'
+			return False, '未找到邮箱登录入口', None
 		await entry.click()
 		try:
 			await password.wait_for(timeout=timeout_ms)
 		except PlaywrightTimeout:
-			return False, '点击邮箱登录后密码框未出现'
+			return False, '点击邮箱登录后密码框未出现', None
 	if not _official(page.url) or await _challenge(page).is_visible():
-		return False, '登录页状态异常或需要人工验证'
+		return False, '登录页状态异常或需要人工验证', None
 	form = password.locator('xpath=ancestor::form[1]')
 	scope = form if await form.count() else page
 	identifier = scope.locator(
@@ -228,18 +261,18 @@ async def _login(page: Page, account: AccountConfig, timeout_ms: int) -> tuple[b
 		identifier = form.locator('input:is([type=text],:not([type])):visible')
 	submit = scope.get_by_role('button', name=LOGIN)
 	if await identifier.count() != 1 or await submit.count() != 1:
-		return False, '未找到唯一的邮箱输入框或登录按钮'
+		return False, '未找到唯一的邮箱输入框或登录按钮', None
 	target = await submit.evaluate(
 		'el => el.getAttribute("formaction") ? el.formAction : el.form?.action || location.href'
 	)
 	if not _official(target) or not _official(page.url):
-		return False, '登录表单提交目标不是官方站点'
+		return False, '登录表单提交目标不是官方站点', None
 	await identifier.fill(account.email)
 	if not _official(page.url):
-		return False, '填写邮箱后页面离开官方站点'
+		return False, '填写邮箱后页面离开官方站点', None
 	await password.fill(account.password)
 	if not _official(page.url) or await _challenge(page).is_visible():
-		return False, '填写密码后页面状态异常或需要人工验证'
+		return False, '填写密码后页面状态异常或需要人工验证', None
 	consent = page.locator('#legal-consent:visible')
 	if await consent.count() == 1:
 		try:
@@ -249,7 +282,7 @@ async def _login(page: Page, account: AccountConfig, timeout_ms: int) -> tuple[b
 		if not checked:
 			await consent.click()
 
-	login_state: dict[str, object] = {'sent': False, 'error': '', 'status': None, 'summary': ''}
+	login_state: dict[str, object] = {'sent': False, 'error': '', 'status': None, 'summary': '', 'sid': None}
 	tasks: set[asyncio.Task] = set()
 
 	def _is_login_api(url: str) -> bool:
@@ -286,8 +319,19 @@ async def _login(page: Page, account: AccountConfig, timeout_ms: int) -> tuple[b
 			success = data.get('success') is True
 			code = _safe_error_text(str(data.get('code') or ''))
 			msg = _safe_error_text(str(data.get('message') or data.get('msg') or ''))
+			payload = data.get('data')
+			if isinstance(payload, dict):
+				sess = payload.get('session')
+				if isinstance(sess, dict) and isinstance(sess.get('sid'), str) and sess['sid']:
+					login_state['sid'] = sess['sid']
 			login_state['summary'] = f'HTTP {resp.status}, success={success}, code={code}, msg={msg}'
-			if not success or resp.status >= 400:
+			if code == 'AUTH_SESSION_LIMIT':
+				login_state['error'] = (
+					'活跃登录会话已达上限（AUTH_SESSION_LIMIT），请在已登录浏览器中打开「登录会话 / Login sessions」点击「退出其他会话 / Sign out other sessions」'
+				)
+			elif code == 'AUTH_SESSION_ISSUANCE_LIMIT':
+				login_state['error'] = '近期新建登录会话过于频繁（AUTH_SESSION_ISSUANCE_LIMIT），请等待滚动窗口过后再试'
+			elif not success or resp.status >= 400:
 				detail = ' / '.join(p for p in (f'HTTP {resp.status}', code, msg) if p)
 				login_state['error'] = f'登录接口拒绝（{detail}）'
 		else:
@@ -315,17 +359,17 @@ async def _login(page: Page, account: AccountConfig, timeout_ms: int) -> tuple[b
 				break
 			error = await _visible_login_error(page)
 			if error:
-				return False, f'登录页提示：{error}'
+				return False, f'登录页提示：{error}', None
 			if login_state['error']:
 				await asyncio.sleep(0.5)
 				if not await password.is_visible():
 					break
-				return False, str(login_state['error'])
+				return False, str(login_state['error']), None
 			now = loop.time()
 			if not login_state['sent'] and now >= no_req_deadline:
 				alerts = await _visible_alerts(page)
 				extra = f'，页面提示：{" | ".join(alerts[:3])}' if alerts else ''
-				return False, f'点击登录后未发出登录请求{extra}'
+				return False, f'点击登录后未发出登录请求{extra}', None
 			if now >= deadline:
 				alerts = await _visible_alerts(page)
 				parts = [f'提交后等待页面跳转超时（{timeout_ms // 1000}秒）']
@@ -335,7 +379,7 @@ async def _login(page: Page, account: AccountConfig, timeout_ms: int) -> tuple[b
 					parts.append('接口：已发送但无响应')
 				if alerts:
 					parts.append(f'页面提示：{" | ".join(alerts[:3])}')
-				return False, '，'.join(parts)
+				return False, '，'.join(parts), None
 			await asyncio.sleep(0.5)
 	finally:
 		page.remove_listener('request', _on_request)
@@ -343,9 +387,10 @@ async def _login(page: Page, account: AccountConfig, timeout_ms: int) -> tuple[b
 		page.remove_listener('response', _on_response)
 		if tasks:
 			await asyncio.gather(*tasks, return_exceptions=True)
+	sid = login_state['sid'] if isinstance(login_state['sid'], str) else None
 	if not _official(page.url) or await _challenge(page).is_visible():
-		return False, '登录后页面状态异常或需要人工验证'
-	return True, ''
+		return False, '登录后页面状态异常或需要人工验证', sid
+	return True, '', sid
 
 
 async def check_profile_page(page: Page, account: AccountConfig, account_name: str, *, timeout_ms: int = 30_000):
@@ -353,6 +398,8 @@ async def check_profile_page(page: Page, account: AccountConfig, account_name: s
 	title = page.get_by_text(TITLE).filter(visible=True)
 	challenge = _challenge(page)
 	missing = '个人资料页加载失败'
+	logged_in_via_password = False
+	login_sid: str | None = None
 	try:
 		response = await open_profile(page, timeout_ms=timeout_ms)
 		if response is not None and response.status >= 400:
@@ -377,12 +424,13 @@ async def check_profile_page(page: Page, account: AccountConfig, account_name: s
 			if not account.has_login_credentials():
 				return _result(account_name, False, '会话已失效，AnyRouter 要求重新登录')
 			missing = '普通邮箱登录未完成，请检查账号登录页面'
-			ok, login_detail = await _login(page, account, timeout_ms)
+			ok, login_detail, login_sid = await _login(page, account, timeout_ms)
 			if not ok:
 				if await challenge.is_visible():
 					return _result(account_name, None, 'AnyRouter 登录需要人工验证')
 				context = '，'.join(part for part in (_masked_email(account.email), await _page_stage(page), login_detail) if part)
 				return _result(account_name, False, f'{missing}（{context}）')
+			logged_in_via_password = True
 			await page.goto(PROFILE, wait_until='domcontentloaded', timeout=timeout_ms)
 		missing = '个人资料页面未显示每日签到卡片'
 		await title.or_(challenge).first.wait_for()
@@ -431,6 +479,9 @@ async def check_profile_page(page: Page, account: AccountConfig, account_name: s
 			missing += f'（{await _page_stage(page)}，{browser_error_code(exc)}）'
 		except Error:
 			missing += f'（浏览器页面状态不可用，{browser_error_code(exc)}）'
+	finally:
+		if logged_in_via_password:
+			await _logout_session(page, login_sid)
 	return _result(account_name, None, missing)
 
 
