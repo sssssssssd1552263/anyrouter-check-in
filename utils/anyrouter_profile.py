@@ -145,17 +145,64 @@ async def _controls(page: Page):
 	return pending, done.or_(badge.filter(has_text=DONE, visible=True)).first
 
 
-async def _login(page: Page, account: AccountConfig, timeout_ms: int) -> bool:
+LOGIN_ERROR = re.compile(
+	r'密码.{0,8}(?:错误|不正确|不对|无效)|用户名.{0,8}(?:错误|不存在|封禁|禁用)|'
+	r'账号.{0,8}(?:错误|不存在|封禁|禁用|锁定|异常)|邮箱.{0,8}(?:错误|不存在|未注册|未验证|格式)|'
+	r'(?:登录|验证)失败|验证码.{0,8}(?:错误|不正确|无效|过期|必填|为空)|请输入.{0,8}验证码|'
+	r'人机验证|安全验证|请完成.{0,5}验证|尝试次数|操作频繁|请求频繁|稍后再试|暂时无法|'
+	r'incorrect|invalid password|login failed|banned|locked|too many|verification code|captcha|disabled|not found|not exist',
+	re.I,
+)
+EMAIL_PATTERN = re.compile(r'[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}')
+TOKEN_PATTERN = re.compile(r'(?<![A-Za-z0-9])[A-Za-z0-9_+/=-]{28,}(?![A-Za-z0-9])')
+
+
+def _safe_error_text(text: str) -> str:
+	text = EMAIL_PATTERN.sub('<email>', text)
+	text = TOKEN_PATTERN.sub('<redacted>', text)
+	return re.sub(r'\s+', ' ', text).strip()[:160]
+
+
+def _masked_email(email: str | None) -> str:
+	if not email or '@' not in email:
+		return ''
+	local, domain = email.split('@', 1)
+	return f'{local[:2]}***@{domain}'
+
+
+async def _visible_login_error(page: Page) -> str:
+	locator = page.locator(
+		'[role="alert"], [data-sonner-toast], [aria-live="assertive"], [aria-live="polite"]'
+	).filter(visible=True)
+	try:
+		for text in await locator.all_inner_texts():
+			cleaned = _safe_error_text(text)
+			if cleaned and LOGIN_ERROR.search(cleaned):
+				return cleaned
+		body = await page.locator('body').inner_text()
+	except Error:
+		return ''
+	for line in body.splitlines():
+		cleaned = _safe_error_text(line)
+		if cleaned and len(cleaned) <= 200 and LOGIN_ERROR.search(cleaned):
+			return cleaned
+	return ''
+
+
+async def _login(page: Page, account: AccountConfig, timeout_ms: int) -> tuple[bool, str]:
 	"""Submit one first-party password form. Interactive verification is handled by the account holder."""
 	password = page.locator('input[type=password]:visible')
 	if not await password.count():
 		entry = page.get_by_role('button', name=EMAIL_LOGIN)
 		if await entry.count() != 1:
-			return False
+			return False, '未找到邮箱登录入口'
 		await entry.click()
-		await password.wait_for(timeout=timeout_ms)
+		try:
+			await password.wait_for(timeout=timeout_ms)
+		except PlaywrightTimeout:
+			return False, '点击邮箱登录后密码框未出现'
 	if not _official(page.url) or await _challenge(page).is_visible():
-		return False
+		return False, '登录页状态异常或需要人工验证'
 	form = password.locator('xpath=ancestor::form[1]')
 	scope = form if await form.count() else page
 	identifier = scope.locator(
@@ -166,21 +213,33 @@ async def _login(page: Page, account: AccountConfig, timeout_ms: int) -> bool:
 		identifier = form.locator('input:is([type=text],:not([type])):visible')
 	submit = scope.get_by_role('button', name=LOGIN)
 	if await identifier.count() != 1 or await submit.count() != 1:
-		return False
+		return False, '未找到唯一的邮箱输入框或登录按钮'
 	target = await submit.evaluate(
 		'el => el.getAttribute("formaction") ? el.formAction : el.form?.action || location.href'
 	)
 	if not _official(target) or not _official(page.url):
-		return False
+		return False, '登录表单提交目标不是官方站点'
 	await identifier.fill(account.email)
 	if not _official(page.url):
-		return False
+		return False, '填写邮箱后页面离开官方站点'
 	await password.fill(account.password)
 	if not _official(page.url) or await _challenge(page).is_visible():
-		return False
+		return False, '填写密码后页面状态异常或需要人工验证'
 	await submit.click()
-	await password.wait_for(state='hidden', timeout=timeout_ms)
-	return _official(page.url) and not await _challenge(page).is_visible()
+	loop = asyncio.get_running_loop()
+	deadline = loop.time() + timeout_ms / 1000
+	while True:
+		if not await password.is_visible():
+			break
+		error = await _visible_login_error(page)
+		if error:
+			return False, f'登录页提示：{error}'
+		if loop.time() >= deadline:
+			return False, f'提交后等待页面跳转超时（{timeout_ms // 1000}秒）'
+		await asyncio.sleep(0.5)
+	if not _official(page.url) or await _challenge(page).is_visible():
+		return False, '登录后页面状态异常或需要人工验证'
+	return True, ''
 
 
 async def check_profile_page(page: Page, account: AccountConfig, account_name: str, *, timeout_ms: int = 30_000):
@@ -212,10 +271,12 @@ async def check_profile_page(page: Page, account: AccountConfig, account_name: s
 			if not account.has_login_credentials():
 				return _result(account_name, False, '会话已失效，AnyRouter 要求重新登录')
 			missing = '普通邮箱登录未完成，请检查账号登录页面'
-			if not await _login(page, account, timeout_ms):
+			ok, login_detail = await _login(page, account, timeout_ms)
+			if not ok:
 				if await challenge.is_visible():
 					return _result(account_name, None, 'AnyRouter 登录需要人工验证')
-				return _result(account_name, False, f'{missing}（{await _page_stage(page)}）')
+				context = '，'.join(part for part in (_masked_email(account.email), await _page_stage(page), login_detail) if part)
+				return _result(account_name, False, f'{missing}（{context}）')
 			await page.goto(PROFILE, wait_until='domcontentloaded', timeout=timeout_ms)
 		missing = '个人资料页面未显示每日签到卡片'
 		await title.or_(challenge).first.wait_for()
@@ -296,7 +357,8 @@ async def check_in_on_profile(account: AccountConfig, account_name: str, provide
 						return _result(account_name, False, '缺少 AnyRouter 登录会话')
 					await context.add_cookies([{'name': 'session', 'value': session, 'url': ORIGIN}])
 				page = await context.new_page()
-				return await check_profile_page(page, account, account_name)
+				timeout_ms = int(os.getenv('CHECKIN_WAIT_TIMEOUT_MS', '30000'))
+				return await check_profile_page(page, account, account_name, timeout_ms=timeout_ms)
 			finally:
 				await browser.close()
 	except (CookieError, Error, OSError, ValueError) as exc:
