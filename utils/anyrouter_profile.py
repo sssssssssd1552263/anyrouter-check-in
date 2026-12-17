@@ -150,7 +150,8 @@ LOGIN_ERROR = re.compile(
 	r'账号.{0,8}(?:错误|不存在|封禁|禁用|锁定|异常)|邮箱.{0,8}(?:错误|不存在|未注册|未验证|格式)|'
 	r'(?:登录|验证)失败|验证码.{0,8}(?:错误|不正确|无效|过期|必填|为空)|请输入.{0,8}验证码|'
 	r'人机验证|安全验证|请完成.{0,5}验证|尝试次数|操作频繁|请求频繁|稍后再试|暂时无法|'
-	r'incorrect|invalid password|login failed|banned|locked|too many|verification code|captcha|disabled|not found|not exist',
+	r'incorrect|invalid password|login failed|banned|locked|too many|verification code|captcha|disabled|not found|not exist|'
+	r'legal terms|agree to|user agreement|privacy policy|同意.{0,10}(?:协议|条款)|隐私政策',
 	re.I,
 )
 EMAIL_PATTERN = re.compile(r'[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}')
@@ -164,8 +165,10 @@ def _safe_error_text(text: str) -> str:
 
 
 def _masked_email(email: str | None) -> str:
-	if not email or '@' not in email:
+	if not email:
 		return ''
+	if '@' not in email:
+		return f'{email[:2]}***'
 	local, domain = email.split('@', 1)
 	return f'{local[:2]}***@{domain}'
 
@@ -225,6 +228,14 @@ async def _login(page: Page, account: AccountConfig, timeout_ms: int) -> tuple[b
 	await password.fill(account.password)
 	if not _official(page.url) or await _challenge(page).is_visible():
 		return False, '填写密码后页面状态异常或需要人工验证'
+	consent = page.locator('#legal-consent:visible')
+	if await consent.count() == 1:
+		try:
+			checked = await consent.is_checked()
+		except Error:
+			checked = (await consent.get_attribute('aria-checked')) == 'true'
+		if not checked:
+			await consent.click()
 	await submit.click()
 	loop = asyncio.get_running_loop()
 	deadline = loop.time() + timeout_ms / 1000
