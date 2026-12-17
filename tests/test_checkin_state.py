@@ -530,7 +530,10 @@ async def test_anyrouter_profile_password_login_logout_and_session_limit(profile
 						e.preventDefault();
 						const r = await fetch('/api/user/login?turnstile=', {method: 'POST'});
 						const j = await r.json();
-						if (j.success) location.href = '/dashboard';
+						if (j.success) {
+							history.pushState({}, '', '/dashboard');
+							document.body.innerHTML = '<div>Dashboard</div>';
+						}
 					});
 				</script>
 			"""
