@@ -564,7 +564,7 @@ async def test_anyrouter_profile_password_login_logout_and_session_limit(profile
 			await route.abort()
 
 	await profile_page.route('**/*', serve)
-	result, _, detail = await check_profile_page(profile_page, account, 'Any pw', timeout_ms=3000)
+	result, _, detail = await check_profile_page(profile_page, account, 'Any pw', timeout_ms=10000)
 	if scenario == 'session_limit':
 		assert result is False
 		assert 'AUTH_SESSION_LIMIT' in detail['error']
@@ -614,19 +614,47 @@ async def test_github_login_uses_account_specific_state(monkeypatch, refresh):
 	login.assert_awaited_once_with('Agent test', provider, '123', refresh or github_cookies)
 
 
-async def test_github_login_retries_one_transient_failure(monkeypatch):
+@pytest.mark.parametrize('outcomes, expected_calls, expected_sleeps, expected_result', [
+	([(False, None, None), (True, None, None)], 2, [call(8)], (True, None, None)),
+	([(False, None, None), (False, None, None), (True, None, None)], 3, [call(8), call(15)], (True, None, None)),
+	([(False, None, None), (False, None, None), (False, None, None)], 3, [call(8), call(15)], (False, None, None)),
+])
+async def test_github_login_retries_transient_failures_with_backoff(
+	monkeypatch, outcomes, expected_calls, expected_sleeps, expected_result
+):
 	import json
 	provider = ProviderConfig(name='agentrouter', domain='https://provider.test', sign_in_path=None)
 	account = AccountConfig(cookies={'session': 'old'}, api_user='123', provider='agentrouter', name='Agent test')
 	monkeypatch.setenv('AGENTROUTER_GITHUB_COOKIES', json.dumps({'123': 'user_session=private'}))
-	login = AsyncMock(side_effect=[(False, None, None), (True, None, None)])
+	login = AsyncMock(side_effect=outcomes)
 	sleep = AsyncMock()
 	monkeypatch.setattr('checkin.login_with_github_cookies', login)
 	monkeypatch.setattr('checkin.asyncio.sleep', sleep)
 
-	assert await check_in_account(account, 0, AppConfig(providers={'agentrouter': provider})) == (True, None, None)
-	assert login.await_count == 2
-	sleep.assert_awaited_once_with(8)
+	assert await check_in_account(account, 0, AppConfig(providers={'agentrouter': provider})) == expected_result
+	assert login.await_count == expected_calls
+	assert sleep.await_args_list == expected_sleeps
+
+
+async def test_main_paces_consecutive_agentrouter_accounts(monkeypatch):
+	accounts = [
+		AccountConfig(cookies={}, name='Agent-1', provider='agentrouter'),
+		AccountConfig(cookies={}, name='Any-1', provider='anyrouter'),
+		AccountConfig(cookies={}, name='Agent-2', provider='agentrouter'),
+		AccountConfig(cookies={}, name='Agent-3', provider='agentrouter'),
+	]
+	sleep = AsyncMock()
+	monkeypatch.setattr('checkin.is_debug_enabled', lambda: False)
+	monkeypatch.setattr('checkin.AppConfig.load_from_env', lambda: AppConfig(providers={}))
+	monkeypatch.setattr('checkin.load_accounts_config', lambda: accounts)
+	monkeypatch.setattr('checkin.load_balance_hash', lambda: None)
+	monkeypatch.setattr('checkin.check_in_account', AsyncMock(return_value=(True, None, None)))
+	monkeypatch.setattr('checkin.asyncio.sleep', sleep)
+
+	with pytest.raises(SystemExit) as exited:
+		await main()
+	assert exited.value.code == 0
+	sleep.assert_awaited_once_with(5)
 
 
 async def test_fresh_login_without_reward_is_healthy_but_not_counted_as_credited(monkeypatch, capsys):

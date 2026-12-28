@@ -165,7 +165,16 @@ jobs:
         if os.environ['ANY_ONLY'] == 'true':
             accounts = [account for account in accounts if account.get('provider', 'anyrouter') == 'anyrouter']
         print(f'[INFO] AnyRouter check-in date: {datetime.now(timezone.utc).date()} (resets at 08:00 Asia/Shanghai)', flush=True)
-        accounts.sort(key=lambda account: account.get('name') != 'Agent-1')
+        agent_accounts = [account for account in accounts if account.get('provider') == 'agentrouter']
+        other_accounts = [account for account in accounts if account.get('provider') != 'agentrouter']
+        agent_accounts.sort(key=lambda account: account.get('name') != 'Agent-1')
+        interleaved = []
+        while agent_accounts or other_accounts:
+            if agent_accounts:
+                interleaved.append(agent_accounts.pop(0))
+            if other_accounts:
+                interleaved.append(other_accounts.pop(0))
+        accounts = interleaved
         for account in accounts:
             if account.get('provider') == 'agentrouter' and account.get('name') == 'Agent-3':
                 print(f"[INFO] Agent-3: configured api_user={account.get('api_user')}", flush=True)

@@ -485,16 +485,18 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		if refreshed_cookies:
 			github_accounts[str(account.api_user)] = refreshed_cookies
 		if str(account.api_user) in github_accounts:
-			login_result = await login_with_github_cookies(
-				account_name, provider_config, account.api_user, github_accounts[str(account.api_user)]
-			)
-			if login_result[0] is not False:
-				return login_result
-			print(f'[WARN] {account_name}: GitHub OAuth failed, retrying once after 8 seconds')
-			await asyncio.sleep(8)
-			return await login_with_github_cookies(
-				account_name, provider_config, account.api_user, github_accounts[str(account.api_user)]
-			)
+			retry_delays = (8, 15)
+			for attempt, delay in enumerate((*retry_delays, 0), start=1):
+				login_result = await login_with_github_cookies(
+					account_name, provider_config, account.api_user, github_accounts[str(account.api_user)]
+				)
+				if login_result[0] is not False or not delay:
+					return login_result
+				print(
+					f'[WARN] {account_name}: GitHub OAuth failed '
+					f'(attempt {attempt}/{len(retry_delays) + 1}), retrying after {delay} seconds'
+				)
+				await asyncio.sleep(delay)
 		print(f'[UNVERIFIED] {account_name}: GitHub login state is missing; session balance reads cannot claim a reward')
 
 	# 邮箱密码优先
@@ -657,7 +659,12 @@ async def main():
 	need_notify = False
 	balance_changed = False
 
+	last_provider = None
 	for i, account in enumerate(accounts):
+		if account.provider == 'agentrouter' and last_provider == 'agentrouter':
+			# ponytail: fixed 5s gap between consecutive AgentRouter logins; make configurable only if rate limits tighten.
+			await asyncio.sleep(5)
+		last_provider = account.provider
 		account_key = f'account_{i + 1}'
 		try:
 			success, user_info_before, user_info_after = await check_in_account(account, i, app_config)

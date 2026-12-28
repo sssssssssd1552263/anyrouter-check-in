@@ -342,6 +342,7 @@ async def login_with_github_cookies(
 			if not received.done():
 				received.set_result(callback_result)
 
+		step_timeout_ms = min(settings.wait_timeout_ms, 45_000)
 		async with asyncio.timeout(settings.wait_timeout_ms / 1000):
 			stage = 'browser launch'
 			context = await launch_login_context(settings, use_proxy=provider_config.use_proxy)
@@ -350,9 +351,13 @@ async def login_with_github_cookies(
 			stage = 'provider navigation'
 			page = await context.new_page()
 			await prepare_browser_page(page)
-			await page.goto(f'{provider_config.domain.rstrip("/")}{provider_config.login_path}', wait_until='domcontentloaded', timeout=settings.wait_timeout_ms)
+			await page.goto(
+				f'{provider_config.domain.rstrip("/")}{provider_config.login_path}',
+				wait_until='domcontentloaded',
+				timeout=step_timeout_ms,
+			)
 			stage = 'provider readiness'
-			await wait_for_waf_ready(page, settings.wait_timeout_ms)
+			await wait_for_waf_ready(page, step_timeout_ms)
 			context.on('response', on_response)
 			stage = 'GitHub button'
 			button = await _first_visible_locator(page, (
@@ -363,7 +368,7 @@ async def login_with_github_cookies(
 			# GitHub consent, CAPTCHA and two-factor prompts require an interactive login.
 			await button.click(timeout=min(settings.wait_timeout_ms, FORM_ACTION_TIMEOUT_MS))
 			stage = 'awaiting OAuth'
-			result = await received
+			result = await asyncio.wait_for(received, timeout=step_timeout_ms / 1000)
 			if result[0] is True:
 				print(f'[SUCCESS] {account_name}: Server confirmed this login reward (checked_in=true)')
 			elif result[0] == 'no_reward':
@@ -371,7 +376,9 @@ async def login_with_github_cookies(
 			elif result[0] is None:
 				print(f'[UNVERIFIED] {account_name}: Login completed without new credit confirmation')
 	except Exception as exc:
-		print(f'[FAILED] {account_name}: GitHub OAuth failed at {stage} ({type(exc).__name__})')
+		net_code = re.search(r'\bnet::(ERR_[A-Z0-9_]{1,60})\b', str(exc))
+		error_label = net_code[1] if net_code and type(exc).__name__ == 'Error' else type(exc).__name__
+		print(f'[FAILED] {account_name}: GitHub OAuth failed at {stage} ({error_label})')
 		if type(exc).__name__ == 'TimeoutError' and context is not None:
 			try:
 				page_kinds = set()
