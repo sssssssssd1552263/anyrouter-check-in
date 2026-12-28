@@ -615,9 +615,9 @@ async def test_github_login_uses_account_specific_state(monkeypatch, refresh):
 
 
 @pytest.mark.parametrize('outcomes, expected_calls, expected_sleeps, expected_result', [
-	([(False, None, None), (True, None, None)], 2, [call(8)], (True, None, None)),
-	([(False, None, None), (False, None, None), (True, None, None)], 3, [call(8), call(15)], (True, None, None)),
-	([(False, None, None), (False, None, None), (False, None, None)], 3, [call(8), call(15)], (False, None, None)),
+	([(False, None, None), (True, None, None)], 2, [call(10)], (True, None, None)),
+	([(False, None, None), (False, None, None), (True, None, None)], 3, [call(10), call(25)], (True, None, None)),
+	([(False, None, None), (False, None, None), (False, None, None)], 3, [call(10), call(25)], (False, None, None)),
 ])
 async def test_github_login_retries_transient_failures_with_backoff(
 	monkeypatch, outcomes, expected_calls, expected_sleeps, expected_result
@@ -654,33 +654,7 @@ async def test_main_paces_consecutive_agentrouter_accounts(monkeypatch):
 	with pytest.raises(SystemExit) as exited:
 		await main()
 	assert exited.value.code == 0
-	sleep.assert_awaited_once_with(5)
-
-
-def test_rotate_proxy_node_cycles_healthy_nodes(monkeypatch):
-	from checkin import _rotate_proxy_node
-
-	monkeypatch.delenv('CHECKIN_PROXY_API', raising=False)
-	assert _rotate_proxy_node('noop') is False
-
-	monkeypatch.setenv('CHECKIN_PROXY_API', 'http://127.0.0.1:9090')
-	client = Mock()
-	client.__enter__ = Mock(return_value=client)
-	client.__exit__ = Mock(return_value=False)
-	client.get.return_value = Mock(json=Mock(return_value={
-		'proxies': {
-			'CHECKIN': {'now': 'CHECKIN_AUTO', 'all': ['CHECKIN_AUTO', 'SG-1', 'SG-2', 'SG-3']},
-			'CHECKIN_AUTO': {'now': 'SG-1'},
-			'SG-1': {'history': [{'delay': 80}]},
-			'SG-2': {'history': [{'delay': 0}]},
-			'SG-3': {'history': [{'delay': 120}]},
-		}
-	}))
-	client.put.return_value = Mock(status_code=204)
-	monkeypatch.setattr('checkin.httpx.Client', Mock(return_value=client))
-
-	assert _rotate_proxy_node('Agent-2') is True
-	client.put.assert_called_once_with('http://127.0.0.1:9090/proxies/CHECKIN', json={'name': 'SG-3'})
+	sleep.assert_awaited_once_with(15)
 
 
 async def test_fresh_login_without_reward_is_healthy_but_not_counted_as_credited(monkeypatch, capsys):

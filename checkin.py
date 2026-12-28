@@ -459,39 +459,6 @@ def format_check_in_notification(detail: dict) -> str:
 	return '\n'.join(lines)
 
 
-def _rotate_proxy_node(reason: str) -> bool:
-	"""Switch mihomo CHECKIN group to the next healthy node to avoid single-IP rate limits."""
-	api = os.getenv('CHECKIN_PROXY_API', '').strip().rstrip('/')
-	if not api:
-		return False
-	try:
-		with httpx.Client(trust_env=False, timeout=5.0) as client:
-			proxies = client.get(f'{api}/proxies').json().get('proxies', {})
-			group = proxies.get('CHECKIN') or {}
-			current = group.get('now')
-			candidates = [name for name in group.get('all', []) if name != 'CHECKIN_AUTO']
-			if not candidates:
-				return False
-			healthy = [
-				name for name in candidates
-				if (proxies.get(name, {}).get('history') or [{}])[-1].get('delay', 0) > 0
-			]
-			pool = healthy or candidates
-			if current == 'CHECKIN_AUTO':
-				current = (proxies.get('CHECKIN_AUTO') or {}).get('now')
-			next_idx = (pool.index(current) + 1) % len(pool) if current in pool else 0
-			target = pool[next_idx]
-			if target == current:
-				return False
-			resp = client.put(f'{api}/proxies/CHECKIN', json={'name': target})
-			if resp.status_code in (200, 204):
-				print(f'[INFO] Rotated proxy node ({next_idx + 1}/{len(pool)}) for {reason}')
-				return True
-	except Exception as exc:
-		print(f'[WARN] Proxy rotation skipped ({type(exc).__name__})')
-	return False
-
-
 async def check_in_account(account: AccountConfig, account_index: int, app_config: AppConfig):
 	"""为单个账号执行签到操作"""
 	account_name = account.get_display_name(account_index)
@@ -518,7 +485,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		if refreshed_cookies:
 			github_accounts[str(account.api_user)] = refreshed_cookies
 		if str(account.api_user) in github_accounts:
-			retry_delays = (8, 15)
+			retry_delays = (10, 25)
 			for attempt, delay in enumerate((*retry_delays, 0), start=1):
 				login_result = await login_with_github_cookies(
 					account_name, provider_config, account.api_user, github_accounts[str(account.api_user)]
@@ -529,7 +496,6 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 					f'[WARN] {account_name}: GitHub OAuth failed '
 					f'(attempt {attempt}/{len(retry_delays) + 1}), retrying after {delay} seconds'
 				)
-				_rotate_proxy_node(f'{account_name} retry {attempt}')
 				await asyncio.sleep(delay)
 		print(f'[UNVERIFIED] {account_name}: GitHub login state is missing; session balance reads cannot claim a reward')
 
@@ -694,15 +660,10 @@ async def main():
 	balance_changed = False
 
 	last_provider = None
-	seen_agentrouter = False
 	for i, account in enumerate(accounts):
-		if account.provider == 'agentrouter':
-			if seen_agentrouter:
-				_rotate_proxy_node(account.get_display_name(i))
-			if last_provider == 'agentrouter':
-				# ponytail: fixed 5s gap between consecutive AgentRouter logins; make configurable only if rate limits tighten.
-				await asyncio.sleep(5)
-			seen_agentrouter = True
+		if account.provider == 'agentrouter' and last_provider == 'agentrouter':
+			# ponytail: fixed 15s cooldown between adjacent AgentRouter logins on the single SG1 IP.
+			await asyncio.sleep(15)
 		last_provider = account.provider
 		account_key = f'account_{i + 1}'
 		try:

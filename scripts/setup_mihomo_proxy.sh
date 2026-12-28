@@ -19,7 +19,6 @@ fi
 
 PROXY_DIR="${RUNNER_TEMP:-/tmp}/checkin-proxy"
 PROXY_PORT="${PROXY_PORT:-7890}"
-PROXY_API_PORT="${PROXY_API_PORT:-9090}"
 PROXY_TEST_URL="${PROXY_TEST_URL:-https://www.google.com/generate_204}"
 MIHOMO_VERSION="${MIHOMO_VERSION:-v1.19.0}"
 PROXY_REQUIRED="${PROXY_REQUIRED:-false}"
@@ -55,7 +54,6 @@ MIHOMO_BIN="${PROXY_DIR}/mihomo-linux-amd64-${MIHOMO_VERSION}"
 
 cat > config.yaml <<EOF
 mixed-port: ${PROXY_PORT}
-external-controller: 127.0.0.1:${PROXY_API_PORT}
 allow-lan: false
 ipv6: false
 mode: rule
@@ -67,8 +65,8 @@ proxy-providers:
     type: http
     proxy: DIRECT
     url: "${PROXY_SUBSCRIPTION_URL}"
-    filter: '新加坡'
-    exclude-filter: 'IPv6'
+    # shortcut: use the user-confirmed WAF-clean node; other SG nodes fail AgentRouter WAF.
+    filter: '^新加坡1\|高速下载\|移动优化$'
     interval: 3600
     path: ./subscription.yaml
     health-check:
@@ -77,19 +75,13 @@ proxy-providers:
       url: https://www.gstatic.com/generate_204
 
 proxy-groups:
-  - name: CHECKIN_AUTO
+  - name: CHECKIN
     type: url-test
     empty-fallback: REJECT
     url: "${PROXY_TEST_URL}"
     interval: 300
     tolerance: 150
     lazy: false
-    use:
-      - subscription
-  - name: CHECKIN
-    type: select
-    proxies:
-      - CHECKIN_AUTO
     use:
       - subscription
 
@@ -128,5 +120,4 @@ echo "[SUCCESS] Proxy is ready: ${PROXY_URL}"
 echo "[INFO] Proxy is scoped to CHECKIN_PROXY_URL (browser/python only, not global HTTP_PROXY)"
 if [[ -n "${GITHUB_ENV:-}" ]]; then
 	echo "CHECKIN_PROXY_URL=${PROXY_URL}" >> "${GITHUB_ENV}"
-	echo "CHECKIN_PROXY_API=http://127.0.0.1:${PROXY_API_PORT}" >> "${GITHUB_ENV}"
 fi
