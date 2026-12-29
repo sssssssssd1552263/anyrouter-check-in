@@ -377,7 +377,7 @@ async def profile_page():
 				pytest.skip('Install Google Chrome to run the offline profile tests')
 			raise
 		try:
-			yield await browser.new_page()
+			yield await browser.new_page(offline=True)
 		finally:
 			await browser.close()
 
@@ -515,9 +515,8 @@ async def test_anyrouter_profile_password_login_logout_and_session_limit(profile
 	async def serve(route):
 		nonlocal logged_in
 		url = route.request.url
-		if url == 'https://anyrouter.top/profile' and not logged_in:
-			await route.fulfill(status=302, headers={'location': 'https://anyrouter.top/sign-in'})
-		elif url == 'https://anyrouter.top/sign-in':
+		# HTTP redirects bypass subsequent Playwright routes; keep this simulated login offline.
+		if url == 'https://anyrouter.top/sign-in' or (url == 'https://anyrouter.top/profile' and not logged_in):
 			html = """
 				<meta charset="utf-8">
 				<form id="f">
@@ -526,6 +525,7 @@ async def test_anyrouter_profile_password_login_logout_and_session_limit(profile
 					<button type="submit">登录</button>
 				</form>
 				<script>
+					history.replaceState({}, '', '/sign-in');
 					document.querySelector('#f').addEventListener('submit', async (e) => {
 						e.preventDefault();
 						const r = await fetch('/api/user/login?turnstile=', {method: 'POST'});
