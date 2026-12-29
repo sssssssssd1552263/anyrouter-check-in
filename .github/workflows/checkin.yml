@@ -53,7 +53,7 @@ jobs:
         echo "✅ 环境初始化完成"
 
     - name: 验证签到回归测试
-      run: uv run pytest tests/test_checkin_state.py tests/test_browser_settings.py tests/test_proxy_download.py -q -o addopts=''
+      run: uv run pytest tests/test_checkin_state.py tests/test_browser_settings.py tests/test_proxy_download.py tests/test_anyrouter_pat.py -q -o addopts=''
 
     - name: 安装系统依赖
       run: |
@@ -62,7 +62,6 @@ jobs:
           fonts-ipafont-gothic fonts-wqy-zenhei fonts-tlwg-loma-otf
 
     - name: 缓存 CloakBrowser 二进制
-      if: ${{ !inputs.any_only }}
       uses: actions/cache@v5
       id: cloakbrowser-cache
       with:
@@ -72,7 +71,6 @@ jobs:
           ${{ runner.os }}-cloakbrowser-
 
     - name: 安装 CloakBrowser
-      if: ${{ !inputs.any_only }}
       run: |
         uv run python -m cloakbrowser install
         echo "✅ CloakBrowser 安装完成"
@@ -104,6 +102,7 @@ jobs:
         CHECKIN_HUMANIZE: true
         CHECKIN_WAIT_TIMEOUT_MS: 120000
         ANYROUTER_ACCOUNTS: ${{ secrets.ANYROUTER_ACCOUNTS }}
+        ANYROUTER_EXTRA_ACCOUNTS: ${{ secrets.ANYROUTER_EXTRA_ACCOUNTS }}
         AGENTROUTER_GITHUB_COOKIES: ${{ secrets.AGENTROUTER_GITHUB_COOKIES }}
         AGENTROUTER_GITHUB_COOKIES_431350: ${{ secrets.AGENTROUTER_GITHUB_COOKIES_431350_V2 }}
         AGENTROUTER_GITHUB_COOKIES_609871: ${{ secrets.AGENTROUTER_GITHUB_COOKIES_609871 }}
@@ -136,6 +135,15 @@ jobs:
         from datetime import datetime, timezone
 
         accounts = json.loads(os.environ['ANYROUTER_ACCOUNTS'])
+        any_extra_accounts = json.loads(os.getenv('ANYROUTER_EXTRA_ACCOUNTS', '') or '[]')
+        if isinstance(any_extra_accounts, dict):
+            any_extra_accounts = [any_extra_accounts]
+        if not isinstance(any_extra_accounts, list):
+            raise ValueError('ANYROUTER_EXTRA_ACCOUNTS must contain a JSON object or array')
+        for extra_account in any_extra_accounts:
+            if not isinstance(extra_account, dict) or extra_account.get('provider', 'anyrouter') != 'anyrouter':
+                raise ValueError('Only AnyRouter accounts are allowed in ANYROUTER_EXTRA_ACCOUNTS')
+            accounts.append(extra_account)
         extra_accounts = json.loads(os.getenv('AGENTROUTER_EXTRA_ACCOUNTS', '') or '[]')
         if isinstance(extra_accounts, dict):
             extra_accounts = [extra_accounts]

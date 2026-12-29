@@ -37,6 +37,7 @@ from utils.browser import (
 )
 from utils.config import AccountConfig, AppConfig, load_accounts_config
 from utils.debug import debug_print, is_debug_enabled
+from utils.newapi import execute_new_api_checkin
 from utils.notify import notify
 from utils.proxy import get_proxy_server
 
@@ -459,6 +460,28 @@ def format_check_in_notification(detail: dict) -> str:
 	return '\n'.join(lines)
 
 
+async def check_in_with_anyrouter_token(account: AccountConfig, account_name: str, provider_config):
+	"""Use a dedicated AnyRouter PAT without changing existing browser-login accounts."""
+	try:
+		cookies = await prepare_cookies(account_name, provider_config, {})
+		if cookies is None:
+			return False, None, {'success': False, 'error': '无法准备 AnyRouter 访问请求'}
+		client_kwargs = {'http2': True, 'timeout': 30.0, 'follow_redirects': False}
+		proxy = get_proxy_server(use_proxy=provider_config.use_proxy)
+		if proxy:
+			client_kwargs['proxy'] = proxy
+		assert isinstance(account.token, str)
+		headers = {'Authorization': f'Bearer {account.token.strip()}', 'Accept': 'application/json'}
+		with httpx.Client(**client_kwargs) as client:
+			client.cookies.update(cookies)
+			success, message = execute_new_api_checkin(client, 'https://anyrouter.top/api/user/checkin', headers)
+	except Exception as exc:
+		success, message = False, f'AnyRouter 访问令牌签到请求失败（{type(exc).__name__}）'
+	level = 'SUCCESS' if success is True else 'UNVERIFIED' if success is None else 'FAILED'
+	print(f'[{level}] {account_name}: {message}')
+	return success, None, None if success is True else {'success': False, 'error': message}
+
+
 async def check_in_account(account: AccountConfig, account_index: int, app_config: AppConfig):
 	"""为单个账号执行签到操作"""
 	account_name = account.get_display_name(account_index)
@@ -471,6 +494,8 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 
 	print(f'[INFO] {account_name}: Using provider "{account.provider}" ({provider_config.domain})')
 	if account.provider == 'anyrouter' and provider_config.domain.rstrip('/') == 'https://anyrouter.top':
+		if account.has_access_token():
+			return await check_in_with_anyrouter_token(account, account_name, provider_config)
 		return await check_in_on_profile(account, account_name, provider_config)
 	if account.provider == 'agentrouter':
 		try:
